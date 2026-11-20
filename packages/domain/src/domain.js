@@ -950,7 +950,9 @@ const Commands = {
       for (const g of groups) {
         let c = Repo.by('customers', 'phone', g.phone)[0];
         if (!c) c = Commands.saveCustomer({ name: g.name, phone: g.phone, area: AREAS.includes(g.area) ? g.area : AREAS[0], address: g.address, tags: [] });
-        Commands.createOrder({ customerId: c.id, source: 'CSV', channel: g.channel, campaignId: g.campaignId, paymentMethod: g.paymentMethod, discount: g.discount, deliveryFee: g.deliveryFee, externalRef: g.ref, at: new Date(g.date + 'T12:00:00Z').toISOString(), lines: g.lines });
+        const o = Commands.createOrder({ customerId: c.id, source: g.source === 'Shopify' ? 'Shopify' : 'CSV', channel: g.channel, campaignId: g.campaignId, paymentMethod: g.paymentMethod, discount: g.discount, deliveryFee: g.deliveryFee, externalRef: g.ref, at: g.at || new Date(g.date + 'T12:00:00Z').toISOString(), address: g.address, area: AREAS.includes(g.area) ? g.area : undefined, lines: g.lines, note: g.note });
+        /* Paid online at checkout (Shopify): record the full amount as a prepayment so nobody collects it again at the door. */
+        if (g.paidRef) Commands.prepay(o.id, { amount: calc(o).value, method: 'Card', ref: g.paidRef });
       }
       return groups.length;
     });

@@ -385,3 +385,60 @@ test('login attempts are rate limited', async () => {
   let last = 0; for (let i = 0; i < 12; i++) last = (await call(null, 'POST', '/api/auth/login', { email: 'z@t.test', password: 'wrong-password' })).status;
   assert.equal(last, 429);
 });
+test('shopify: owner connects, signed webhooks import orders once, bad SKUs are listed, secrets stay on the server', async () => {
+  const { toGroup, egPhone } = await import('../src/shopify.ts');
+  const crypto = await import('node:crypto');
+  assert.equal(egPhone('+20 100 123 4567'), '01001234567'); assert.equal(egPhone('00201112223334'), '01112223334'); assert.equal(egPhone('0101 222 3333'), '01012223333');
+  const order = (n: number, sku = 'tee-ivr', extra: any = {}) => ({ id: `gid://shopify/Order/${n}`, name: `#${n}`, createdAt: new Date().toISOString(), test: false, cancelledAt: null, displayFinancialStatus: 'PENDING', note: null, phone: null,
+    shippingAddress: { name: 'Shop Buyer', phone: '+201001112233', address1: '5 Road 9', address2: '', city: 'maadi', province: 'Cairo' },
+    totalDiscountsSet: { shopMoney: { amount: '40.0' } }, totalShippingPriceSet: { shopMoney: { amount: '60.0' } },
+    lineItems: { nodes: [{ sku, title: 'Tee', currentQuantity: 2, originalUnitPriceSet: { shopMoney: { amount: '500.0' } } }] }, ...extra });
+  const g = toGroup(order(1));
+  assert.deepEqual([g.ref, g.phone, g.area, g.paymentMethod, g.discount, g.deliveryFee, g.lines[0]], ['shopify:1', '01001112233', 'Maadi', 'COD', 40, 60, { sku: 'TEE-IVR', qty: 2, price: 500 }]);
+  assert.equal(toGroup(order(1, 'x', { shippingAddress: { city: 'Atlantis' } })).area, 'New Cairo');
+
+  /* A stand-in for Shopify's token, GraphQL and webhook endpoints. */
+  const store: Record<string, any> = { 101: order(101), 102: order(102, 'NOPE-1'), 103: order(103, 'TEE-BLK', { displayFinancialStatus: 'PAID' }) };
+  const realFetch = globalThis.fetch, calls: string[] = [];
+  globalThis.fetch = (async (url: string, init: any) => {
+    calls.push(String(url));
+    if (String(url).endsWith('/admin/oauth/access_token')) return init.body.get('client_secret') === 'shh' ? Response.json({ access_token: 'tok', expires_in: 86399 }) : new Response('no', { status: 400 });
+    const { query, variables } = JSON.parse(init.body);
+    if (query.includes('shop {')) return Response.json({ data: { shop: { name: 'Test Store' } } });
+    if (query.includes('webhookSubscriptionCreate')) { assert.equal(variables.sub.uri, 'https://app.test/api/shopify/webhook'); return Response.json({ data: { webhookSubscriptionCreate: { webhookSubscription: { id: 'gid://shopify/WebhookSubscription/1' }, userErrors: [] } } }); }
+    if (query.includes('order(id:')) return Response.json({ data: { order: store[variables.id.split('/').pop()] ?? null } });
+    if (query.includes('orders(first: 50')) return Response.json({ data: { orders: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: Object.values(store) } } });
+    if (query.includes('orders(first: 1)')) return Response.json({ data: { orders: { nodes: [] } } });
+    if (query.includes('webhookSubscriptionDelete')) return Response.json({ data: { webhookSubscriptionDelete: { userErrors: [] } } });
+    throw new Error('unexpected Shopify call ' + query);
+  }) as any;
+  try {
+    const hook = (id: number, secret = 'shh') => { const body = JSON.stringify({ id, admin_graphql_api_id: `gid://shopify/Order/${id}` }); return app.inject({ method: 'POST', url: '/api/shopify/webhook', headers: { 'content-type': 'application/json', 'x-shopify-hmac-sha256': crypto.createHmac('sha256', secret).update(body).digest('base64') }, payload: body }); };
+    assert.equal((await hook(101)).statusCode, 404);   // nothing connected yet
+    assert.equal((await call('ops', 'POST', '/api/shopify', { shop: 'test', clientId: 'id', clientSecret: 'shh' })).status, 403);
+    assert.equal((await call('owner', 'POST', '/api/shopify', { shop: 'evil.com/x', clientId: 'id', clientSecret: 'shh' })).status, 422);
+    assert.equal((await call('owner', 'POST', '/api/shopify', { shop: 'test', clientId: 'id', clientSecret: 'wrong' })).status, 422);
+    const con = await app.inject({ method: 'POST', url: '/api/shopify', headers: { cookie: cookies.owner, 'x-forwarded-proto': 'https', host: 'app.test' }, payload: { shop: 'https://Test.myshopify.com/', clientId: 'id', clientSecret: 'shh' } });
+    assert.equal(con.statusCode, 200, con.body);
+    assert.ok(!con.body.includes('shh') && !con.body.includes('tok'), 'secret and token never reach the browser');
+    assert.equal(JSON.parse(con.body).shop, 'test.myshopify.com');
+
+    assert.equal((await hook(101, 'forged')).statusCode, 401);
+    assert.equal((await hook(101)).statusCode, 200);
+    assert.equal((await hook(101)).statusCode, 200);   // Shopify retries: still one order
+    const o = (await pool.query(`SELECT id, source, channel, area, discount, delivery_fee FROM orders WHERE external_ref='shopify:101'`)).rows;
+    assert.deepEqual(o.map(x => [x.source, x.channel, x.area, x.discount, x.delivery_fee]), [['Shopify', 'Website', 'Maadi', 40, 60]]);
+    assert.equal((await hook(102)).statusCode, 200);
+    let st = (await call('owner', 'GET', '/api/shopify')).json();
+    assert.equal(st.skipped.length, 1); assert.match(st.skipped[0].reason, /NOPE-1/);
+
+    const s = (await call('owner', 'POST', '/api/shopify/sync', {})).json();
+    assert.deepEqual([s.imported, s.already, s.skipped.length], [1, 1, 1]);
+    const paid = (await pool.query(`SELECT p.method, p.amount FROM payments p JOIN orders o ON o.id=p.order_id WHERE o.external_ref='shopify:103'`)).rows;
+    assert.deepEqual(paid, [{ method: 'Card', amount: 2 * 500 - 40 + 60 }]);
+    await full(); assert.ok(integrity().every(c => c.ok), 'books still balance');
+
+    assert.equal((await call('owner', 'DELETE', '/api/shopify')).json().connected, false);
+    assert.ok(calls.some(u => u.includes('graphql')) && (await call('owner', 'GET', '/api/shopify')).json().connected === false);
+  } finally { globalThis.fetch = realFetch; }
+});

@@ -18,6 +18,11 @@ export async function runUi({chromium,URL,SHOT,PW,chrome}){
  for(const [hash,tabs] of [['#/inventory',['Finished goods','Raw materials','Production','BOM & costing','Reservations','Movement journal']],['#/shipping',['Dispatch queue','With carriers','Failed follow-up','Returns & exchanges']],['#/finance',['Profit & loss','Collections from carriers','Operating expenses','Customer collections','Business cash & refunds','Accounts','Closed periods']],['#/staff',['Today','Monthly sheet','Employees']],['#/settings',['Workspace','Operational rules','Drivers & couriers','Data sources','Roles','Activity history','Data & scale','Limitations']]]){await go(hash);for(const t of tabs){await p.locator('.tabs button',{hasText:t}).first().click();await p.waitForTimeout(30);ok(`tab ${hash} ${t}`,(await p.locator('#main').innerText()).length>100);const name=(hash+t).replace(/[^a-z]/gi,'');await shot('t-'+name)}}
  // Integrity on screen
  await go('#/settings');await p.locator('.tabs button',{hasText:'Data & scale'}).click();ok('checks pass ui',(await p.locator('#main').innerText()).includes('checks pass'));
+ // Shopify: not connected by default, bad store address refused, webhook route reachable through Vercel routing
+ await p.locator('.tabs button',{hasText:'Data sources'}).click();await p.waitForSelector('#main button:has-text("Connect Shopify")');await shot('shopify-card');
+ ok('shopify webhook route',(await p.request.post(URL+'api/shopify/webhook',{headers:{'content-type':'application/json'},data:'{}'})).status()===404);
+ await clickBtn('Connect Shopify');await p.waitForSelector('dialog[open]');await shot('m-shopify');await p.fill('input[name=shop]','evil.com/x');await p.fill('input[name=clientId]','id');await p.fill('input[name=clientSecret]','secret');await p.click('dialog button[type=submit]');await p.waitForTimeout(150);
+ const fe=await p.locator('#formError').innerText();ok('shopify bad address refused',fe.includes('.myshopify.com'),fe);await p.keyboard.press('Escape');
  // New multi-line order
  await go('#/orders');const before=await ev(()=>Repo.all('orders').length);
  await clickBtn('+ New order');await p.waitForSelector('dialog[open]');await shot('m-neworder');

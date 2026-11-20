@@ -9,6 +9,7 @@ import { Rule, ROLES } from '@commerce-os/domain';
 import { pool, ensureColumns, migrateDb, describeDbError } from './db.ts';
 import { COOKIE, SESSION_DAYS, createSession, destroySession, destroyUserSessions, userFromToken, hashPassword, checkPassword, validPassword, dummyHash, tooManyAttempts, recordFailure, ensureAdmin, ensureDemoLogins } from './auth.ts';
 import { Forbidden, runCommand, resetDemo, loadTest, restore, ensureWorkspace, startTestMode, endTestMode, testModeSince, type User } from './store.ts';
+import * as Shopify from './shopify.ts';
 import { version, snapshotPage, snapshotBatch, driverSnapshot, employeeSnapshot, changesSince, backupChunks, redactDelta } from './reads.ts';
 
 declare module 'fastify' { interface FastifyRequest { user: User | null } }
@@ -176,6 +177,16 @@ export async function buildApp({ serveStatic = false } = {}) {
   app.post('/api/admin/load-test', { preHandler: [demoOnly, owner] }, async req => {
     const n = Number((req.body as any)?.orders); if (![1000, 5000, 20000].includes(n)) throw new Rule('Choose 1,000, 5,000 or 20,000 orders.');
     const t = performance.now(), r = await loadTest(n); return { ...r, totalMs: performance.now() - t };
+  });
+
+  /* Shopify store connection (owner only). The webhook is public but signed with the app secret. */
+  app.get('/api/shopify', { preHandler: owner }, async () => Shopify.status());
+  app.post('/api/shopify', { preHandler: owner }, async req => Shopify.connect(req.body, `${req.protocol}://${req.host}`));
+  app.delete('/api/shopify', { preHandler: owner }, async () => Shopify.disconnect());
+  app.post('/api/shopify/sync', { preHandler: owner }, async () => Shopify.sync());
+  await app.register(async s => {
+    s.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));   // the signature covers the exact bytes
+    s.post('/api/shopify/webhook', async (req, reply) => reply.code(await Shopify.webhook(req.body as Buffer, req.headers['x-shopify-hmac-sha256'])).send());
   });
 
   if (serveStatic) {

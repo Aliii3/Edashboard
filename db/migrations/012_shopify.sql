@@ -1,0 +1,2 @@
+-- One Shopify store connection. Holds the app secret, so it never leaves the server (not in snapshots or backups).
+CREATE TABLE shopify (id int PRIMARY KEY CHECK (id = 1), shop text NOT NULL, shop_name text, client_id text NOT NULL, client_secret text NOT NULL, token text, token_expires timestamptz, webhook_id text, last_sync timestamptz, skipped jsonb NOT NULL DEFAULT '[]', connected_at timestamptz NOT NULL DEFAULT now());

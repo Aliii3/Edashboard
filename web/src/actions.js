@@ -563,6 +563,18 @@ const A = {
   /* account and team */
   accountModal() { const u = Session.user; modal('Your account', `${row('Name', esc(u.name))}${row('Email', esc(u.email))}${row('Role', esc(u.role))}${row('Language', `<button type="button" class="small" data-a="toggleLang" data-no-i18n>${isAr() ? 'English' : 'العربية'}</button>`)}<h3 class="mt">Change password</h3><div class="formgrid mt">${field('Current password', 'current', 'password', '', 'autocomplete="current-password"')}${field('New password (10+ characters)', 'next', 'password', '', 'autocomplete="new-password"')}</div><div class="actions mt"><button type="button" data-a="logout">Sign out</button></div>`, async f => { if (!f.next) return; await request('/api/me/password', { method: 'POST', body: f }); toast('Password changed.'); }, 'Save'); },
   async logout() { closeModal(); await request('/api/auth/logout', { method: 'POST', body: {} }); Session.onAuthLost?.(); },
+  /* Shopify store connection */
+  async loadShopify() { await run(async () => { ui.shopify = await request('/api/shopify'); render(); }); },
+  shopifyModal() {
+    modal('Connect Shopify', `<ol class="plain small"><li>In Shopify, open the Dev Dashboard and create an app for your store.</li><li>Give it the read_orders access scope, and allow protected customer data (name, phone, address).</li><li>Install the app on your store, then copy its client ID and client secret here.</li></ol><div class="formgrid mt">${field('Store address', 'shop', 'text', '', 'required placeholder="your-store.myshopify.com" autocomplete="off"')}${field('Client ID', 'clientId', 'text', '', 'required autocomplete="off"')}${field('Client secret', 'clientSecret', 'password', '', 'required autocomplete="off"')}</div><p class="inlinehelp">Products must use the same SKU here as in Shopify. Orders with an unknown SKU or no valid mobile number are listed so you can fix them.</p>`, async f => {
+      ui.shopify = await request('/api/shopify', { method: 'POST', body: f }); render(); toast('Shopify connected.');
+    }, 'Connect');
+  },
+  async shopifySync() {
+    await run(async () => { const r = await request('/api/shopify/sync', { method: 'POST', body: {} }); ui.shopify = await request('/api/shopify'); await pull(true); render(); return r; },
+      r => `${r.imported} new, ${r.already} already here, ${r.skipped.length} not imported.`);
+  },
+  shopifyDisconnectModal() { modal('Disconnect Shopify?', '<p>New store orders stop arriving. Orders already imported stay as they are.</p>', async () => { ui.shopify = await request('/api/shopify', { method: 'DELETE' }); render(); toast('Shopify disconnected.'); }, 'Disconnect', { danger: true }); },
   async loadTeam() { await run(async () => { ui.team = await request('/api/users'); render(); }); },
   userModal(id) {
     const u = id ? ui.team.users.find(x => x.id === id) : { name: '', email: '', role: 'operations', driverId: '', employeeId: '', active: true };

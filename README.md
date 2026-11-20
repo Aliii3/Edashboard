@@ -1,6 +1,6 @@
 # Commerce OS
 
-An e-commerce operating system for orders, customers, inventory, production, shipping, private drivers, collections, marketing and profitability. It works manually first. Integrations are optional and not yet built.
+An e-commerce operating system for orders, customers, inventory, production, shipping, private drivers, collections, marketing and profitability. It works manually first. The one integration so far is optional Shopify order import.
 
 ## Stack
 
@@ -40,6 +40,8 @@ If anything fails, nothing is saved.
 **Printed documents.** Shipping labels and invoices print at 10 × 10 or 10 × 15 cm for thermal label printers, with a Code 128 barcode of the order number (`web/src/print.js`). The phone and return address come from Settings → Workspace.
 
 **Courier reconciliation.** Recording a courier's payment checks the ticked deliveries against the amount received. A courier statement (CSV, or rows pasted from Excel) ticks matching deliveries by tracking number, delivery ID or order number.
+
+**Shopify orders.** The owner connects a store in Settings → Data sources with the client ID and secret of a Dev Dashboard app installed on that store (scope `read_orders`, plus protected customer data). On a public https address, a signed `orders/create` webhook brings each new order in as a New order; the order is fetched back from the Admin API, not taken from the webhook. "Sync now" pulls recent orders and retries skipped ones. Products are matched by SKU. An order with an unknown SKU or no valid Egyptian mobile is listed, not imported. Orders paid at checkout get a Card prepayment. The app secret stays in the `shopify` table and never reaches browsers or backups (`server/src/shopify.ts`).
 
 **Staff attendance.** Employees and one attendance record per person per day (Present, Late, Absent, Leave, Day off), with a daily sheet, a monthly sheet and CSV export. Owner and operations record it; finance can read it; warehouse and drivers never receive it.
 

@@ -114,6 +114,7 @@ const PATTERNS = [
   [/^(Present|Late|Absent|Leave|Day off)( [\d:–-]+)?$/, (m, a, b) => `${AR[a]}${b || ''}`],
   [/^(\d+) orders? (confirmed|assigned|shipped|marked ready|picked up)\.$/, (m, a, b) => `${a} طلب: ${BULK[b]}.`],
   [/^(\d+) (confirmed|assigned|shipped|marked ready|picked up), (\d+) skipped$/, (m, a, b, c) => `${a} ${BULK[b]}، و${c} تم تخطيها`],
+  [/^(\d+) new, (\d+) already here, (\d+) not imported\.$/, (m, a, b, c) => `${a} جديد، ${b} موجود بالفعل، ${c} لم يتم استيراده.`],
   [/^(.+) holds no cash to receive\.$/, (m, a) => `${a} ليس معه نقدية للاستلام.`],
 ];
 const BULK = { confirmed: 'تم التأكيد', assigned: 'تم الإسناد', shipped: 'تم الشحن', 'marked ready': 'أصبح جاهزًا', 'picked up': 'تم الاستلام' };
