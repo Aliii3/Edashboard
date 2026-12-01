@@ -574,6 +574,7 @@ const A = {
     await run(async () => { const r = await request('/api/shopify/sync', { method: 'POST', body: {} }); ui.shopify = await request('/api/shopify'); await pull(true); render(); return r; },
       r => `${r.imported} new, ${r.already} already here, ${r.skipped.length} not imported.`);
   },
+  async shopifyDismiss(id) { await run(async () => { ui.shopify = await request(`/api/shopify/attention/${encodeURIComponent(id)}`, { method: 'DELETE' }); render(); }); },
   shopifyDisconnectModal() { modal('Disconnect Shopify?', '<p>New store orders stop arriving. Orders already imported stay as they are.</p>', async () => { ui.shopify = await request('/api/shopify', { method: 'DELETE' }); render(); toast('Shopify disconnected.'); }, 'Disconnect', { danger: true }); },
   async loadTeam() { await run(async () => { ui.team = await request('/api/users'); render(); }); },
   userModal(id) {

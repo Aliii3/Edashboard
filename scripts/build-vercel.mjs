@@ -39,7 +39,8 @@ await build({
    Frankfurt (fra1) matches a Neon database in eu-central-1. Override with FUNCTION_REGION. */
 const regions = (process.env.FUNCTION_REGION || 'fra1').split(',').map(x => x.trim()).filter(Boolean);
 await writeFile(path.join(fn, '.vc-config.json'), JSON.stringify({ runtime: 'nodejs22.x', handler: 'index.mjs', launcherType: 'Nodejs', shouldAddHelpers: false, supportsResponseStreaming: true, maxDuration: 60, regions }, null, 2));
-await writeFile(path.join(out, 'config.json'), JSON.stringify({ version: 3, routes: [
+/* Daily Shopify catch-up (03:00 UTC). Hobby plans allow one run a day; it does nothing until CRON_SECRET is set. */
+await writeFile(path.join(out, 'config.json'), JSON.stringify({ version: 3, crons: [{ path: '/api/shopify/cron', schedule: '0 3 * * *' }], routes: [
   { src: '^/assets/(.*)$', headers: { 'cache-control': 'public, max-age=31536000, immutable' }, continue: true },
   { src: '^/api/(.*)$', dest: '/api?__path=$1' },
   { handle: 'filesystem' },

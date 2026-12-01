@@ -389,7 +389,7 @@ test('shopify: owner connects, signed webhooks import orders once, bad SKUs are 
   const { toGroup, egPhone } = await import('../src/shopify.ts');
   const crypto = await import('node:crypto');
   assert.equal(egPhone('+20 100 123 4567'), '01001234567'); assert.equal(egPhone('00201112223334'), '01112223334'); assert.equal(egPhone('0101 222 3333'), '01012223333');
-  const order = (n: number, sku = 'tee-ivr', extra: any = {}) => ({ id: `gid://shopify/Order/${n}`, name: `#${n}`, createdAt: new Date().toISOString(), test: false, cancelledAt: null, displayFinancialStatus: 'PENDING', note: null, phone: null,
+  const order = (n: number, sku = 'tee-ivr', extra: any = {}) => ({ id: `gid://shopify/Order/${n}`, name: `#${n}`, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), test: false, cancelledAt: null, displayFinancialStatus: 'PENDING', note: null, phone: null,
     shippingAddress: { name: 'Shop Buyer', phone: '+201001112233', address1: '5 Road 9', address2: '', city: 'maadi', province: 'Cairo' },
     totalDiscountsSet: { shopMoney: { amount: '40.0' } }, totalShippingPriceSet: { shopMoney: { amount: '60.0' } },
     lineItems: { nodes: [{ sku, title: 'Tee', currentQuantity: 2, originalUnitPriceSet: { shopMoney: { amount: '500.0' } } }] }, ...extra });
@@ -441,4 +441,85 @@ test('shopify: owner connects, signed webhooks import orders once, bad SKUs are 
     assert.equal((await call('owner', 'DELETE', '/api/shopify')).json().connected, false);
     assert.ok(calls.some(u => u.includes('graphql')) && (await call('owner', 'GET', '/api/shopify')).json().connected === false);
   } finally { globalThis.fetch = realFetch; }
+});
+test('shopify: later changes reach the order here once; what the rules forbid is flagged for a person', async () => {
+  const crypto = await import('node:crypto');
+  const t0 = Date.now(), at = (min: number) => new Date(t0 + min * 60_000).toISOString(), money = (a: number) => ({ shopMoney: { amount: String(a) } });
+  const base = (n: number): any => ({ id: `gid://shopify/Order/${n}`, name: `#${n}`, createdAt: at(0), updatedAt: at(0), test: false, cancelledAt: null, displayFinancialStatus: 'PENDING', note: null, phone: null, totalReceivedSet: money(0),
+    shippingAddress: { name: 'Shop Buyer', phone: '+201001112233', address1: '5 Road 9', address2: '', city: 'maadi', province: 'Cairo' },
+    totalDiscountsSet: money(0), totalShippingPriceSet: money(0), lineItems: { nodes: [{ sku: 'TEE-IVR', title: 'Tee', currentQuantity: 1, originalUnitPriceSet: money(500) }] } });
+  const store: Record<string, any> = { 201: base(201), 202: base(202), 203: base(203) }, topics: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init: any) => {
+    if (String(url).endsWith('/admin/oauth/access_token')) return Response.json({ access_token: 'tok', expires_in: 86399 });
+    const { query, variables } = JSON.parse(init.body);
+    if (query.includes('shop {')) return Response.json({ data: { shop: { name: 'Test Store' } } });
+    if (query.includes('webhookSubscriptionCreate')) { topics.push(variables.topic); return Response.json({ data: { webhookSubscriptionCreate: { webhookSubscription: { id: `gid://shopify/WebhookSubscription/${topics.length}` }, userErrors: [] } } }); }
+    if (query.includes('webhookSubscriptionDelete')) return Response.json({ data: { webhookSubscriptionDelete: { userErrors: [] } } });
+    if (query.includes('order(id:')) return Response.json({ data: { order: store[variables.id.split('/').pop()] ?? null } });
+    if (query.includes('orders(first: 50')) { assert.match(variables.q, /^updated_at:>=/); return Response.json({ data: { orders: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: Object.values(store) } } }); }
+    if (query.includes('orders(first: 1)')) return Response.json({ data: { orders: { nodes: [] } } });
+    throw new Error('unexpected Shopify call ' + query);
+  }) as any;
+  const hook = (n: number | null, topic = 'orders/updated') => { const body = JSON.stringify(n ? { id: n, admin_graphql_api_id: `gid://shopify/Order/${n}` } : { id: 1, domain: 'test.myshopify.com' }); return app.inject({ method: 'POST', url: '/api/shopify/webhook', headers: { 'content-type': 'application/json', 'x-shopify-topic': topic, 'x-shopify-hmac-sha256': crypto.createHmac('sha256', 'shh').update(body).digest('base64') }, payload: body }); };
+  const here = async (n: number) => (await pool.query(`SELECT id, status, notes::text AS notes FROM orders WHERE external_ref=$1`, ['shopify:' + n])).rows[0];
+  const shop = async () => (await call('owner', 'GET', '/api/shopify')).json();
+  try {
+    const con = await app.inject({ method: 'POST', url: '/api/shopify', headers: { cookie: cookies.owner, 'x-forwarded-proto': 'https', host: 'app.test' }, payload: { shop: 'test', clientId: 'id', clientSecret: 'shh' } });
+    assert.equal(con.statusCode, 200, con.body);
+    assert.deepEqual(topics, ['ORDERS_CREATE', 'ORDERS_UPDATED', 'APP_UNINSTALLED']);
+    for (const n of [201, 202, 203]) assert.equal((await hook(n, 'orders/create')).statusCode, 200);
+
+    /* Cancelled on Shopify while still New here: cancelled here too, nothing to flag. A repeat changes nothing. */
+    store[201] = { ...store[201], updatedAt: at(1), cancelledAt: at(1) };
+    assert.equal((await hook(201)).statusCode, 200); assert.equal((await hook(201)).statusCode, 200);
+    assert.equal((await here(201)).status, 'Cancelled');
+    assert.equal((await shop()).attention.length, 0);
+
+    /* Paid later while not yet sent: one Card prepayment, however often it is delivered, and an older version arriving late is ignored. */
+    const pending202 = store[202];
+    store[202] = { ...pending202, updatedAt: at(2), displayFinancialStatus: 'PAID', totalReceivedSet: money(500) };
+    assert.deepEqual((await Promise.all([hook(202), hook(202), hook(202)])).map(r => r.statusCode), [200, 200, 200]);   // duplicates arriving at once
+    store[202] = pending202; await hook(202); store[202] = { ...pending202, updatedAt: at(2), displayFinancialStatus: 'PAID', totalReceivedSet: money(500) };
+    const paid = async () => (await pool.query(`SELECT p.method, p.amount FROM payments p JOIN orders o ON o.id=p.order_id WHERE o.external_ref='shopify:202'`)).rows;
+    assert.deepEqual(await paid(), [{ method: 'Card', amount: 500 }]);
+
+    /* Cancelled on Shopify after the parcel left: the parcel is not cancelled here, a person is told on the order and on the card. */
+    const o203 = await here(203);
+    await cmd('ops', 'confirmOrder', o203.id); await cmd('ops', 'advanceOrder', o203.id, 'Ready');
+    const d = (await cmd('ops', 'assign', o203.id, 'driver', 'DRV-1')).json().result; assert.equal((await cmd('wh', 'pickup', d.id)).status, 200);
+    store[203] = { ...store[203], updatedAt: at(3), cancelledAt: at(3) };
+    await hook(203); await hook(203);
+    const after203 = await here(203);
+    assert.equal(after203.status, 'Shipped'); assert.match(after203.notes, /Cancelled on Shopify, but not here/);
+    let att = (await shop()).attention; assert.equal(att.length, 1); assert.equal(att[0].orderId, o203.id);
+
+    /* Edited and partly refunded on Shopify: flagged with what it is now. */
+    store[202] = { ...store[202], updatedAt: at(4), displayFinancialStatus: 'PARTIALLY_REFUNDED', lineItems: { nodes: [{ ...store[202].lineItems.nodes[0], currentQuantity: 2 }] } };
+    await hook(202);
+    att = (await shop()).attention; assert.equal(att.length, 2); assert.match(att[1].reason, /Refunded on Shopify.*Items changed on Shopify\. Now: 2 × TEE-IVR/);
+    assert.deepEqual(await paid(), [{ method: 'Card', amount: 500 }]);
+
+    /* A change Shopify never delivered is caught by the next sync, including the daily scheduled one. */
+    store[202] = { ...store[202], updatedAt: at(5), shippingAddress: { ...store[202].shippingAddress, address1: '7 Road 10' } };
+    delete process.env.CRON_SECRET;
+    assert.equal((await call(null, 'GET', '/api/shopify/cron')).status, 401);   // no secret set: never runs
+    process.env.CRON_SECRET = 'cron-secret';
+    assert.equal((await app.inject({ method: 'GET', url: '/api/shopify/cron', headers: { authorization: 'Bearer wrong' } })).statusCode, 401);
+    const cron = await app.inject({ method: 'GET', url: '/api/shopify/cron', headers: { authorization: 'Bearer cron-secret' } });
+    assert.equal(cron.statusCode, 200, cron.body); assert.equal(JSON.parse(cron.body).imported, 0);
+    att = (await shop()).attention; assert.equal(att.length, 3); assert.match(att[2].reason, /Delivery details changed on Shopify\. Now: .*7 Road 10/);
+
+    /* Dismissing is owner-only and removes just that item. */
+    assert.equal((await call('ops', 'DELETE', `/api/shopify/attention/${att[0].id}`)).status, 403);
+    assert.deepEqual((await call('owner', 'DELETE', `/api/shopify/attention/${att[0].id}`)).json().attention.map((x: any) => x.id), [att[1].id, att[2].id]);
+
+    /* The app removed from the store: shown on the card, and the daily job stops calling Shopify. */
+    assert.equal((await hook(null, 'app/uninstalled')).statusCode, 200);
+    const st = await shop(); assert.ok(st.removedAt); assert.equal(st.webhook, false);
+    assert.deepEqual(JSON.parse((await app.inject({ method: 'GET', url: '/api/shopify/cron', headers: { authorization: 'Bearer cron-secret' } })).body), { connected: true });
+
+    await full(); assert.ok(integrity().every(c => c.ok), 'books still balance');
+    await call('owner', 'DELETE', '/api/shopify');
+  } finally { globalThis.fetch = realFetch; delete process.env.CRON_SECRET; }
 });

@@ -170,12 +170,14 @@ function teamTab() {
 function shopifyCard() {
   const sh = ui.shopify;
   if (!sh) { A.loadShopify(); return card('Shopify store', pad('<p class="empty">Loading…</p>')); }
-  if (!sh.connected) return card('Shopify store', pad(`<p class="subtitle">Connect your Shopify store and every new store order appears here as a New order by itself, with the customer, items, discount and delivery fee. Orders paid online arrive as prepaid.</p><div class="actions mt">${btn('Connect Shopify', 'shopifyModal', undefined, { cls: 'primary' })}</div>`), 'Not connected');
-  const skipped = sh.skipped || [];
+  if (!sh.connected) return card('Shopify store', pad(`<p class="subtitle">Connect your Shopify store and every new store order appears here as a New order by itself, with the customer, items, discount and delivery fee. Orders paid online arrive as prepaid. Cancellations and payments made later on Shopify follow by themselves, and other changes are flagged for you.</p><div class="actions mt">${btn('Connect Shopify', 'shopifyModal', undefined, { cls: 'primary' })}</div>`), 'Not connected');
+  const skipped = sh.skipped || [], attention = sh.attention || [];
   return card('Shopify store', pad(`${row('Store name', `${esc(sh.shopName || '')} <small>${esc(sh.shop)}</small>`)}${row('New orders', sh.webhook ? badge('Arrive automatically') : `<span class="muted">Use Sync now</span>`)}${row('Last sync', sh.lastSync ? fdt(sh.lastSync) : '—')}`
-    + (sh.webhook ? '' : note('Shopify can only send orders to a public https address, so automatic orders start once the app runs on its live address. Sync now imports them meanwhile.', 'warning'))
+    + (sh.removedAt ? note(`<strong>The app was removed from your Shopify store.</strong> ${fdt(sh.removedAt)}<br>No orders arrive until you install it again in Shopify, then Disconnect here and Connect again.`, 'warning')
+      : sh.webhook ? '' : note('Shopify can only send orders to a public https address, so automatic orders start once the app runs on its live address. Sync now imports them meanwhile.', 'warning'))
+    + (attention.length ? `<h3 class="mt">Needs attention</h3><p class="inlinehelp">Changed on Shopify after the order arrived here, in a way that can't be applied by itself. The same note is on the order.</p>${simpleTable(['Shopify order', 'Order here', 'Date', 'What happened', ''], attention.map(x => `<tr><td>${esc(x.name)}</td><td>${orderA(x.orderId)}</td><td>${fdt(x.at)}</td><td class="wrap">${esc(x.reason)}</td><td>${btn('Dismiss', 'shopifyDismiss', x.id, { cls: 'small' })}</td></tr>`))}` : '')
     + (skipped.length ? `<h3 class="mt">Orders not imported</h3>${simpleTable(['Shopify order', 'Date', 'Why'], skipped.map(x => `<tr><td>${esc(x.name)}</td><td>${fdt(x.at)}</td><td class="wrap">${esc(x.reason)}</td></tr>`))}<p class="inlinehelp">Fix the cause (for example, give the product the same SKU as in Shopify), then press Sync now.</p>` : '')
-    + `<div class="actions mt">${btn('Sync now', 'shopifySync', undefined, { cls: 'primary' })}${btn('Disconnect', 'shopifyDisconnectModal', undefined, { cls: 'ghost' })}</div>`), 'Connected');
+    + `<div class="actions mt">${btn('Sync now', 'shopifySync', undefined, { cls: 'primary' })}${btn('Disconnect', 'shopifyDisconnectModal', undefined, { cls: 'ghost' })}</div>`), sh.removedAt ? 'Not connected' : 'Connected');
 }
 function settingsView() {
   const s = S(), tab = ui.set.tab;

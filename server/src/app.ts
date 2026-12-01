@@ -184,9 +184,11 @@ export async function buildApp({ serveStatic = false } = {}) {
   app.post('/api/shopify', { preHandler: owner }, async req => Shopify.connect(req.body, `${req.protocol}://${req.host}`));
   app.delete('/api/shopify', { preHandler: owner }, async () => Shopify.disconnect());
   app.post('/api/shopify/sync', { preHandler: owner }, async () => Shopify.sync());
+  app.delete('/api/shopify/attention/:id', { preHandler: owner }, async req => Shopify.dismiss((req.params as any).id));
+  app.get('/api/shopify/cron', async (req, reply) => (await Shopify.scheduled(req.headers.authorization)) ?? reply.code(401).send());
   await app.register(async s => {
     s.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));   // the signature covers the exact bytes
-    s.post('/api/shopify/webhook', async (req, reply) => reply.code(await Shopify.webhook(req.body as Buffer, req.headers['x-shopify-hmac-sha256'])).send());
+    s.post('/api/shopify/webhook', async (req, reply) => reply.code(await Shopify.webhook(req.body as Buffer, req.headers['x-shopify-hmac-sha256'], req.headers['x-shopify-topic'])).send());
   });
 
   if (serveStatic) {

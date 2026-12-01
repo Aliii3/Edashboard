@@ -1,7 +1,9 @@
-/* Shopify store connection. New store orders arrive by webhook (orders/create) and
-   are fetched back from the Admin API, so the payload itself is never trusted. "Sync now"
-   pulls recent orders too, which also retries orders that were skipped earlier.
-   Orders go through the normal importOrders command, so every business rule applies. */
+/* Shopify store connection. New and changed store orders arrive by webhook (orders/create,
+   orders/updated) and are fetched back from the Admin API, so the payload itself is never trusted.
+   "Sync now" and a daily job pull orders updated since the last sync, which also retries orders
+   skipped earlier and catches webhooks Shopify never delivered.
+   Every change goes through the normal commands, so every business rule applies. What the rules
+   don't allow (cancelling a parcel already out, edits after import) is flagged for a person. */
 import crypto from 'node:crypto';
 import { AREAS, GOVERNORATES, Rule } from '@commerce-os/domain';
 import { pool } from './db.ts';
@@ -38,7 +40,9 @@ async function gql(c: any, query: string, variables: any = {}) {
   return j.data;
 }
 
-const ORDER = `id name createdAt test cancelledAt displayFinancialStatus note phone
+const TOPICS = ['ORDERS_CREATE', 'ORDERS_UPDATED', 'APP_UNINSTALLED'];
+const ORDER = `id name createdAt updatedAt test cancelledAt displayFinancialStatus note phone
+  totalReceivedSet { shopMoney { amount } }
   shippingAddress { name phone address1 address2 city province }
   totalDiscountsSet { shopMoney { amount } } totalShippingPriceSet { shopMoney { amount } }
   lineItems(first: 100) { nodes { sku title currentQuantity originalUnitPriceSet { shopMoney { amount } } } }`;
@@ -73,23 +77,81 @@ export function toGroup(o: any) {
   };
 }
 
-/* 'imported', 'exists', or why it was skipped. */
-async function importOne(o: any): Promise<string> {
-  if (o.cancelledAt) return 'Cancelled on Shopify.';
+/* The facts about a Shopify order that matter here. Changes between two of these are acted on once. */
+type State = { cancelled: boolean; paid: boolean; refunded: boolean; items: string; delivery: string };
+function stateOf(o: any): State {
   const g = toGroup(o);
-  if ((await pool.query('SELECT 1 FROM orders WHERE external_ref=$1', [g.ref])).rowCount) return 'exists';
-  try { await runCommand(BOT, 'importOrders', [[g]]); return 'imported'; }
+  return { cancelled: !!o.cancelledAt, paid: o.displayFinancialStatus === 'PAID', refunded: /REFUNDED/.test(o.displayFinancialStatus || ''),
+    items: g.lines.map((l: any) => `${l.qty} × ${l.sku}`).join(', '), delivery: `${g.name} · ${g.phone} · ${g.address}` };
+}
+const saveState = (ref: string, o: any, s: State) => pool.query(`INSERT INTO shopify_orders (ref, updated_at, state) VALUES ($1,$2,$3)
+  ON CONFLICT (ref) DO UPDATE SET updated_at=EXCLUDED.updated_at, state=EXCLUDED.state WHERE shopify_orders.updated_at < EXCLUDED.updated_at`, [ref, o.updatedAt, s]);
+
+/* 'imported', 'exists', or why it was skipped. An order already here is brought up to date instead. */
+async function importOne(o: any): Promise<string> {
+  const g = toGroup(o), now = stateOf(o);
+  const here = (await pool.query('SELECT id, status FROM orders WHERE external_ref=$1', [g.ref])).rows[0];
+  if (here) { await update(here, o, now); return 'exists'; }
+  if (o.cancelledAt) return 'Cancelled on Shopify.';
+  try { await runCommand(BOT, 'importOrders', [[g]]); }
   catch (e: any) {
     if (e.code === '23505') return 'exists';   // the webhook and a sync raced; the database kept one
     if (e instanceof Rule) return e.message;
     throw e;
   }
+  await saveState(g.ref, o, now);
+  return 'imported';
+}
+
+/* Claims this Shopify version of the order by compare-and-swap, so a repeat, an older delivery, or a
+   webhook racing a sync finds nothing to do. No connection is held while acting, so bursts can't starve the pool.
+   On an error the claim is put back, so the next retry or sync tries again. */
+async function update(here: { id: number; status: string }, o: any, now: State) {
+  const ref = toGroup(o).ref;
+  const old = (await pool.query('SELECT updated_at, state FROM shopify_orders WHERE ref=$1', [ref])).rows[0];
+  if (old && new Date(old.updated_at) >= new Date(o.updatedAt)) return;
+  const won = (await pool.query(`INSERT INTO shopify_orders (ref, updated_at, state) VALUES ($1,$2,$3)
+    ON CONFLICT (ref) DO UPDATE SET updated_at=EXCLUDED.updated_at, state=EXCLUDED.state
+    WHERE shopify_orders.updated_at = $4 AND shopify_orders.updated_at < EXCLUDED.updated_at`, [ref, o.updatedAt, now, old?.updated_at ?? null])).rowCount;
+  if (!won) return;   // another delivery got there first
+  /* Imported before changes were tracked: start from what this order shows here. */
+  const was: State = old?.state ?? { ...now, refunded: false, cancelled: here.status === 'Cancelled', paid: !!(await pool.query('SELECT 1 FROM payments WHERE ref=$1', [`Shopify ${o.name}`])).rowCount };
+  try { await apply(here, o, was, now); }
+  catch (e) {
+    if (old) await pool.query('UPDATE shopify_orders SET updated_at=$2, state=$3 WHERE ref=$1 AND updated_at=$4', [ref, old.updated_at, old.state, o.updatedAt]);
+    else await pool.query('DELETE FROM shopify_orders WHERE ref=$1 AND updated_at=$2', [ref, o.updatedAt]);
+    throw e;
+  }
+}
+const OPEN = ['New', 'Confirmed', 'Processing', 'Ready'], OUT = ['Shipped', 'Failed Delivery'];
+async function apply(here: { id: number; status: string }, o: any, was: State, now: State) {
+  const why: string[] = [];
+  const tryRun = async (name: string, args: any[], fail: string) => {
+    try { await runCommand(BOT, name, args); } catch (e) { if (!(e instanceof Rule)) throw e; why.push(`${fail} ${e.message}`); }
+  };
+  if (now.cancelled && !was.cancelled && here.status !== 'Cancelled') await tryRun('cancelOrder', [here.id, `Cancelled on Shopify (${o.name})`], 'Cancelled on Shopify, but not here:');
+  if (now.paid && !was.paid && !now.cancelled) {
+    if (OPEN.includes(here.status)) await tryRun('prepay', [here.id, { amount: amt(o.totalReceivedSet), method: 'Card', ref: `Shopify ${o.name}` }], 'Paid on Shopify, but the payment was not recorded here:');
+    else if (OUT.includes(here.status)) why.push('Marked paid on Shopify while the parcel is out. If the customer paid online, tell the carrier not to collect and record the payment here.');
+    /* Delivered or returned: marking a cash-on-delivery order paid afterwards is routine on Shopify. */
+  }
+  if (now.refunded && !was.refunded) why.push('Refunded on Shopify. If money went back to the customer, record the return or refund here.');
+  if (!now.cancelled && now.items !== was.items) why.push(`Items changed on Shopify. Now: ${now.items}.`);
+  if (!now.cancelled && now.delivery !== was.delivery) why.push(`Delivery details changed on Shopify. Now: ${now.delivery}.`);
+  if (!why.length) return;
+  const reason = why.join(' ');
+  await runCommand(BOT, 'addOrderNote', [here.id, `Shopify ${o.name}: ${reason}`]);
+  await pool.query(`UPDATE shopify SET attention = attention || $1::jsonb WHERE id=1`, [JSON.stringify([{ id: crypto.randomUUID(), orderId: here.id, name: o.name, at: new Date().toISOString(), reason }])]);
 }
 const skipOf = (o: any, reason: string): Skip => ({ ref: 'shopify:' + String(o.id).split('/').pop(), name: o.name, at: o.createdAt, reason });
 
 export async function status() {
   const c = await read();
-  return c ? { connected: true, shop: c.shop, shopName: c.shop_name, webhook: !!c.webhook_id, lastSync: c.last_sync, connectedAt: c.connected_at, skipped: c.skipped } : { connected: false };
+  return c ? { connected: true, shop: c.shop, shopName: c.shop_name, webhook: !!c.webhook_id, lastSync: c.last_sync, connectedAt: c.connected_at, skipped: c.skipped, attention: c.attention, removedAt: c.removed_at } : { connected: false };
+}
+export async function dismiss(id: unknown) {
+  await pool.query(`UPDATE shopify SET attention = (SELECT coalesce(jsonb_agg(x), '[]') FROM jsonb_array_elements(attention) x WHERE x->>'id' <> $1) WHERE id=1`, [String(id ?? '')]);
+  return status();
 }
 
 export async function connect(body: any, baseUrl: string) {
@@ -101,25 +163,30 @@ export async function connect(body: any, baseUrl: string) {
   /* Shopify only delivers webhooks to public https addresses. Locally, "Sync now" does the work. */
   let webhookId: string | null = null;
   if (baseUrl.startsWith('https://')) {
-    const r = (await gql(c, `mutation($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) { webhookSubscriptionCreate(topic: $topic, webhookSubscription: $sub) { webhookSubscription { id } userErrors { message } } }`,
-      { topic: 'ORDERS_CREATE', sub: { uri: `${baseUrl}/api/shopify/webhook`, format: 'JSON' } })).webhookSubscriptionCreate;
-    webhookId = r.webhookSubscription?.id ?? null;
-    if (!webhookId && !r.userErrors.some((e: any) => /taken|exists/i.test(e.message))) throw new Rule(`Shopify did not accept the webhook: ${r.userErrors.map((e: any) => e.message).join('; ')}`);
-    webhookId ??= 'existing';
+    const ids: string[] = [];
+    for (const topic of TOPICS) {
+      const r = (await gql(c, `mutation($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) { webhookSubscriptionCreate(topic: $topic, webhookSubscription: $sub) { webhookSubscription { id } userErrors { message } } }`,
+        { topic, sub: { uri: `${baseUrl}/api/shopify/webhook`, format: 'JSON' } })).webhookSubscriptionCreate;
+      if (!r.webhookSubscription?.id && !r.userErrors.some((e: any) => /taken|exists/i.test(e.message))) throw new Rule(`Shopify did not accept the ${topic} webhook: ${r.userErrors.map((e: any) => e.message).join('; ')}`);
+      ids.push(r.webhookSubscription?.id ?? 'existing');
+    }
+    webhookId = ids.join(',');
   }
   await pool.query(`INSERT INTO shopify (id, shop, shop_name, client_id, client_secret, token, token_expires, webhook_id) VALUES (1,$1,$2,$3,$4,$5,$6,$7)
-    ON CONFLICT (id) DO UPDATE SET shop=$1, shop_name=$2, client_id=$3, client_secret=$4, token=$5, token_expires=$6, webhook_id=$7, last_sync=NULL, skipped='[]', connected_at=now()`, [shop, name, clientId, clientSecret, c.token, c.token_expires, webhookId]);
+    ON CONFLICT (id) DO UPDATE SET shop=$1, shop_name=$2, client_id=$3, client_secret=$4, token=$5, token_expires=$6, webhook_id=$7, last_sync=NULL, skipped='[]', removed_at=NULL, connected_at=now()`, [shop, name, clientId, clientSecret, c.token, c.token_expires, webhookId]);
   return status();
 }
 
 export async function disconnect() {
   const c = await read(); if (!c) return { connected: false };
-  if (c.webhook_id?.startsWith('gid://')) await gql(c, 'mutation($id: ID!) { webhookSubscriptionDelete(id: $id) { userErrors { message } } }', { id: c.webhook_id }).catch(() => {});   // best effort: the store may already have removed the app
+  for (const id of String(c.webhook_id || '').split(',').filter(x => x.startsWith('gid://')))
+    await gql(c, 'mutation($id: ID!) { webhookSubscriptionDelete(id: $id) { userErrors { message } } }', { id }).catch(() => {});   // best effort: the store may already have removed the app
   await pool.query('DELETE FROM shopify WHERE id=1');
   return { connected: false };
 }
 
-/* Pulls orders since the last sync (first time: 30 days), reaching back far enough to retry earlier skips.
+/* Pulls orders created or changed since the last sync (first time: 30 days), reaching back far enough
+   to retry earlier skips (an order's updated_at is never before its created_at).
    Shopify only serves the last 60 days of orders by default. */
 export async function sync() {
   const c = await read(); if (!c) throw new Rule('Connect a Shopify store first.');
@@ -128,7 +195,7 @@ export async function sync() {
   const out = { imported: 0, already: 0, skipped: [] as Skip[] }, started = new Date().toISOString();
   let after: string | null = null, pages = 0;
   do {
-    const d: any = (await gql(c, `query($q: String!, $after: String) { orders(first: 50, after: $after, sortKey: CREATED_AT, query: $q) { pageInfo { hasNextPage endCursor } nodes { ${ORDER} } } }`, { q: `created_at:>='${new Date(from).toISOString()}'`, after })).orders;
+    const d: any = (await gql(c, `query($q: String!, $after: String) { orders(first: 50, after: $after, sortKey: UPDATED_AT, query: $q) { pageInfo { hasNextPage endCursor } nodes { ${ORDER} } } }`, { q: `updated_at:>='${new Date(from).toISOString()}'`, after })).orders;
     for (const o of d.nodes) { const r = await importOne(o); if (r === 'imported') out.imported++; else if (r === 'exists') out.already++; else out.skipped.push(skipOf(o, r)); }
     after = d.pageInfo.hasNextPage ? d.pageInfo.endCursor : null;
   } while (after && ++pages < 20);   // shortcut: stops at 1,000 orders per sync; press again for more
@@ -136,11 +203,22 @@ export async function sync() {
   return out;
 }
 
-/* Returns the HTTP status for Shopify: 401 rejects a forgery, 500 asks Shopify to retry later. */
-export async function webhook(raw: Buffer, hmac: unknown) {
+/* The daily catch-up (Vercel Cron). Vercel sends CRON_SECRET as a bearer token; without it set, nothing runs. */
+export async function scheduled(auth: unknown) {
+  const secret = process.env.CRON_SECRET, hash = (s: string) => crypto.createHash('sha256').update(s).digest();
+  if (!secret || !crypto.timingSafeEqual(hash(String(auth ?? '')), hash(`Bearer ${secret}`))) return null;
+  const c = await read();
+  return c && !c.removed_at ? sync() : { connected: !!c };
+}
+
+/* Returns the HTTP status for Shopify: 401 rejects a forgery, 500 asks Shopify to retry later.
+   shortcut: the work runs before replying, so a slow cold start can pass Shopify's 5-second limit; the
+   retry and the daily catch-up repair it. Move the work after the reply if Shopify's delivery log shows timeouts. */
+export async function webhook(raw: Buffer, hmac: unknown, topic: unknown) {
   const c = await read(); if (!c) return 404;
   const want = crypto.createHmac('sha256', c.client_secret).update(raw).digest(), got = Buffer.from(String(hmac ?? ''), 'base64');
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return 401;
+  if (topic === 'app/uninstalled') { await pool.query('UPDATE shopify SET removed_at=now(), webhook_id=NULL, token=NULL, token_expires=NULL WHERE id=1'); return 200; }
   const id = JSON.parse(raw.toString('utf8')).admin_graphql_api_id;
   if (!id) return 200;   // e.g. a test delivery sent from the Shopify admin
   const o = (await gql(c, `query($id: ID!) { order(id: $id) { ${ORDER} } }`, { id })).order;
